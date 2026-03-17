@@ -18,7 +18,9 @@
 #include <type_traits>
 #include <cassert>
 #include <vector>
+#include <queue>
 #include <stack>
+#include <unordered_map>
 #include <unordered_set>
 #include <initializer_list>
 
@@ -126,6 +128,14 @@ struct dynamic_shape {
 struct tape_node_base {
     virtual ~tape_node_base() = default;
     virtual void propagate(const void* grad_output) = 0;
+
+    // For topological backward: collect input edges (operand creators)
+    struct input_edge {
+        tape_node_base* creator;
+        void*           grad_data;
+    };
+    virtual void get_input_edges(std::vector<input_edge>& out) const = 0;
+    virtual void ensure_operand_grads() const = 0;
 };
 
 template <typename Op, typename T>
@@ -135,7 +145,26 @@ struct tape_node final : tape_node_base {
     explicit tape_node(Op&& o) : op(std::move(o)) {}
 
     void propagate(const void* grad_output) override {
-        op.backward(*static_cast<const T*>(grad_output));
+        // grad_output is a Scalar* pointing to the gradient data.
+        // Wrap it in a tensor with the same shape as op.result for backward().
+        T grad_tensor(op.result.shape());
+        auto* src = static_cast<const typename T::value_type*>(grad_output);
+        std::copy_n(src, grad_tensor.total_size(), grad_tensor.data());
+        op.backward(grad_tensor);
+    }
+
+    void get_input_edges(std::vector<input_edge>& out) const override {
+        for (auto* t : op.operands()) {
+            if (t && t->creator())
+                out.push_back({t->creator(), t->grad_data()});
+        }
+    }
+
+    void ensure_operand_grads() const override {
+        for (auto* t : op.operands()) {
+            if (t && t->requires_grad() && t->grad().empty())
+                t->set_requires_grad(true);
+        }
     }
 };
 
@@ -178,6 +207,8 @@ private:
 
 public:
     // --- Constructors ---
+
+    basic_tensor() = default;
 
     explicit basic_tensor(Shape shape, const Allocator& alloc = Allocator())
         : data_(shape.size(), Scalar{0}, alloc)
@@ -502,7 +533,7 @@ basic_tensor<T, S, A> rms_norm(ExecPolicy /*policy*/,
 
 
 // ============================================================================
-// 9. BACKWARD — topological sort via DFS
+// 9. BACKWARD — topological sort (Kahn's algorithm)
 // ============================================================================
 
 template <scalar T, typename S, typename A>
@@ -513,12 +544,70 @@ void basic_tensor<T, S, A>::backward() {
     // Seed gradient = 1.0
     grad_.assign(total_size(), T{1});
 
-    // Simple propagation through creator chain
-    // For a full topological sort we would need the tape to track
-    // all intermediate tensors. With the current creator-pointer design,
-    // we propagate through the linear chain of creators.
-    if (creator_) {
-        creator_->propagate(static_cast<const void*>(grad_.data()));
+    if (!creator_) return;
+
+    // Maps: node -> output tensor's grad pointer, node -> in-degree
+    std::unordered_map<tape_node_base*, void*>  output_grad;
+    std::unordered_map<tape_node_base*, size_t> in_degree;
+
+    output_grad[creator_.get()] = grad_.data();
+    in_degree[creator_.get()] = 0;
+
+    // BFS discovery: find all reachable nodes, map each to its output grad
+    {
+        std::queue<tape_node_base*> discover;
+        discover.push(creator_.get());
+
+        while (!discover.empty()) {
+            auto* node = discover.front();
+            discover.pop();
+
+            node->ensure_operand_grads();
+
+            std::vector<tape_node_base::input_edge> edges;
+            node->get_input_edges(edges);
+
+            for (auto& edge : edges) {
+                if (!output_grad.contains(edge.creator)) {
+                    output_grad[edge.creator] = edge.grad_data;
+                    in_degree[edge.creator] = 0;
+                    discover.push(edge.creator);
+                }
+            }
+        }
+    }
+
+    // Count in-degrees: how many consumers must propagate before this node
+    for (auto& [node, deg] : in_degree) {
+        std::vector<tape_node_base::input_edge> edges;
+        node->get_input_edges(edges);
+        for (auto& edge : edges) {
+            if (in_degree.contains(edge.creator))
+                in_degree[edge.creator]++;
+        }
+    }
+
+    // Kahn's BFS: process nodes in topological order
+    std::queue<tape_node_base*> ready;
+    for (auto& [node, deg] : in_degree) {
+        if (deg == 0)
+            ready.push(node);
+    }
+
+    while (!ready.empty()) {
+        auto* node = ready.front();
+        ready.pop();
+
+        node->propagate(output_grad[node]);
+
+        std::vector<tape_node_base::input_edge> edges;
+        node->get_input_edges(edges);
+        for (auto& edge : edges) {
+            if (in_degree.contains(edge.creator)) {
+                if (--in_degree[edge.creator] == 0)
+                    ready.push(edge.creator);
+            }
+        }
     }
 }
 
