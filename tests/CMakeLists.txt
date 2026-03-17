@@ -1,0 +1,11 @@
+function(nabla_add_test NAME)
+    add_executable(${NAME} ${NAME}.cpp)
+    target_link_libraries(${NAME} PRIVATE nabla::nabla)
+    target_compile_options(${NAME} PRIVATE ${NABLA_COMPILE_FLAGS})
+    add_test(NAME ${NAME} COMMAND ${NAME})
+endfunction()
+
+nabla_add_test(test_tensor_basic)
+nabla_add_test(test_ops_forward)
+nabla_add_test(test_ops_backward)
+nabla_add_test(test_gpu)
